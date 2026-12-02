@@ -8,6 +8,7 @@ Unified Master Visualization & Dynamic Analysis Suite for Radiotherapy CT Dose:
 4. Total Dose 3-view comparison (3D ResNet U-Net alone - NO GNN baseline).
 5. Total Dose single-model bar diagrams (MRE, MAE, % within 10%) & quantitative table.
 6. Comprehensive inference latency benchmark across all 3 models with dedicated summary table.
+7. Aligned literature comparison metrics (δ < 3% D_max, γ(2%/2 mm), γ(3%/3 mm), γ(1%/1 mm), MRE/RAE, GPU latency).
 """
 
 from __future__ import annotations
@@ -135,13 +136,7 @@ def compute_gamma_index_3d(
 # 2. Live Evaluation Runner (Per-Angle and Total Dose)
 # ==============================================================================
 def run_live_pipeline():
-    """Load trained checkpoints, evaluate all 12 test patients, and render all paper figures and tables.
-
-    Args:
-        None.
-    Returns:
-        None. Writes comparison PNGs, summary tables (.txt/.png), loss curves, and slice metadata to outputs/.
-    """
+    """Load trained checkpoints, evaluate all 12 test patients, and render all paper figures and tables."""
     print("=" * 85)
     print("STARTING LIVE MODEL INFERENCE AND METRICS CALCULATION")
     print("=" * 85)
@@ -242,21 +237,33 @@ def run_live_pipeline():
         xf_g = construct_batch_features(rho_flat_t, rho_t, coords_norm_t, coords_cm_t, theta_t, bounds_cm, 8).to(device)
         theta_dev = theta_t.to(device)
 
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_u0 = time.perf_counter()
         with torch.no_grad():
             pred_u = unet(xf_u, theta_dev)[0].cpu().numpy().reshape(grid_shape)  # in 1e-12 Gy
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        lat_u_ms = (time.perf_counter() - t_u0) * 1000.0
+
+        t_g0 = time.perf_counter()
+        with torch.no_grad():
             pred_g = gnn(xf_g, theta_dev)[0].cpu().numpy().reshape(grid_shape)   # in 1e-12 Gy
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        lat_g_ms = (time.perf_counter() - t_g0) * 1000.0
 
         gt_dose = (raw_doses[mid_idx] / GLOBAL_DOSE_SCALE).astype(np.float32)  # in 1e-12 Gy
         d_max = float(gt_dose.max())
         tissue_mask = rho > 0.005
 
-        # Calculate live clinical metrics for Single Beam
-        gamma3_u = compute_gamma_index_3d(pred_u, gt_dose, tissue_mask, (1.0, 1.0, 1.0), 3.0, 3.0)
-        gamma2_u = compute_gamma_index_3d(pred_u, gt_dose, tissue_mask, (1.0, 1.0, 1.0), 2.0, 2.0)
+        # Calculate live clinical metrics for Single Beam (2.0 mm isotropic voxels)
+        gamma3_u = compute_gamma_index_3d(pred_u, gt_dose, tissue_mask, (2.0, 2.0, 2.0), 3.0, 3.0)
+        gamma2_u = compute_gamma_index_3d(pred_u, gt_dose, tissue_mask, (2.0, 2.0, 2.0), 2.0, 2.0)
         mae_u = float(np.mean(np.abs(pred_u[tissue_mask] - gt_dose[tissue_mask])))
 
-        gamma3_g = compute_gamma_index_3d(pred_g, gt_dose, tissue_mask, (1.0, 1.0, 1.0), 3.0, 3.0)
-        gamma2_g = compute_gamma_index_3d(pred_g, gt_dose, tissue_mask, (1.0, 1.0, 1.0), 2.0, 2.0)
+        gamma3_g = compute_gamma_index_3d(pred_g, gt_dose, tissue_mask, (2.0, 2.0, 2.0), 3.0, 3.0)
+        gamma2_g = compute_gamma_index_3d(pred_g, gt_dose, tissue_mask, (2.0, 2.0, 2.0), 2.0, 2.0)
         mae_g = float(np.mean(np.abs(pred_g[tissue_mask] - gt_dose[tissue_mask])))
 
         # In-field region: dose >= 5% of Dmax within patient
@@ -267,16 +274,38 @@ def run_live_pipeline():
         else:
             mre_u, mre_g = 0.0, 0.0
 
-        # Voxels within 5% error (relative to Dmax standard, in-field)
+        # δ-index passing rates (relative to D_max: δ < 3% for Arsini et al. comparison, δ <= 5% for Table 2)
         diff_pct_u = (np.abs(pred_u - gt_dose) / (d_max + 1e-8)) * 100.0
         diff_pct_g = (np.abs(pred_g - gt_dose) / (d_max + 1e-8)) * 100.0
+        delta3_body_u = float((diff_pct_u[tissue_mask] < 3.0).mean() * 100.0)
+        delta3_body_g = float((diff_pct_g[tissue_mask] < 3.0).mean() * 100.0)
+        delta3_inf_u = float((diff_pct_u[in_f] < 3.0).mean() * 100.0) if np.any(in_f) else 100.0
+        delta3_inf_g = float((diff_pct_g[in_f] < 3.0).mean() * 100.0) if np.any(in_f) else 100.0
         w5_u = float((diff_pct_u[in_f] <= 5.0).mean() * 100.0) if np.any(in_f) else 100.0
         w5_g = float((diff_pct_g[in_f] <= 5.0).mean() * 100.0) if np.any(in_f) else 100.0
 
         per_angle_results[pt_id] = {
             "theta": theta_val,
-            "unet": {"gamma_3": gamma3_u, "gamma_2": gamma2_u, "mre": mre_u, "mae": mae_u, "w5": w5_u},
-            "gnn":  {"gamma_3": gamma3_g, "gamma_2": gamma2_g, "mre": mre_g, "mae": mae_g, "w5": w5_g},
+            "unet": {
+                "gamma_3": gamma3_u,
+                "gamma_2": gamma2_u,
+                "mre": mre_u,
+                "mae": mae_u,
+                "w5": w5_u,
+                "delta3_body": delta3_body_u,
+                "delta3_inf": delta3_inf_u,
+                "lat_ms": lat_u_ms,
+            },
+            "gnn": {
+                "gamma_3": gamma3_g,
+                "gamma_2": gamma2_g,
+                "mre": mre_g,
+                "mae": mae_g,
+                "w5": w5_g,
+                "delta3_body": delta3_body_g,
+                "delta3_inf": delta3_inf_g,
+                "lat_ms": lat_g_ms,
+            },
         }
 
         # ---------------------------------------------------------------------
@@ -310,17 +339,48 @@ def run_live_pipeline():
         tot_mae = float(np.mean(diff_tot_abs) / GLOBAL_DOSE_SCALE)
         tot_mre = float(np.mean(diff_tot_abs / (tot_gt_dose[tot_mask] + 0.05 * GLOBAL_DOSE_SCALE)) * 100.0)
 
+        # Primary voxel-matched Gamma (2%/2 mm), cross-model Gamma (3%/3 mm), and SOTA reference (1%/1 mm)
+        tot_gamma_2_2 = compute_gamma_index_3d(
+            pred_tot_dose,
+            tot_gt_dose,
+            tot_mask,
+            voxel_size_mm=(2.0, 2.0, 2.0),
+            dose_pct=2.0,
+            dta_mm=2.0,
+            threshold_pct=10.0,
+        )
+        tot_gamma_3_3 = compute_gamma_index_3d(
+            pred_tot_dose,
+            tot_gt_dose,
+            tot_mask,
+            voxel_size_mm=(2.0, 2.0, 2.0),
+            dose_pct=3.0,
+            dta_mm=3.0,
+            threshold_pct=10.0,
+        )
+        tot_gamma_1_1 = compute_gamma_index_3d(
+            pred_tot_dose,
+            tot_gt_dose,
+            tot_mask,
+            voxel_size_mm=(2.0, 2.0, 2.0),
+            dose_pct=1.0,
+            dta_mm=1.0,
+            threshold_pct=10.0,
+        )
+
         total_dose_results[pt_id] = {
             "mre": tot_mre,
             "mae": tot_mae,
             "w10": tot_w10,
             "w5": tot_w5,
+            "gamma_2_2": tot_gamma_2_2,
+            "gamma_3_3": tot_gamma_3_3,
+            "gamma_1_1": tot_gamma_1_1,
         }
 
         # ---------------------------------------------------------------------
         # Part C: Render Multi-View Visuals Directly in Matplotlib
         # ---------------------------------------------------------------------
-        # 1. Per-Angle Figure (2 Rows x 3 Columns)
         meta_pa = render_per_angle_patient_figure(
             pt_id=pt_id,
             theta=theta_val,
@@ -333,7 +393,6 @@ def run_live_pipeline():
             out_file=PER_ANGLE_DIR / f"{pt_id}_per_angle_comparison.png",
         )
 
-        # 2. Total Dose Figure (2 Rows x 2 Columns) - U-Net Alone
         meta_tot = render_total_dose_patient_figure(
             pt_id=pt_id,
             rho=tot_rho,
@@ -395,9 +454,15 @@ def run_live_pipeline():
     print(f"\n  [✓] Exported slice & angle metadata to: {meta_json_path.name} & {meta_txt_path.name}")
 
     # -------------------------------------------------------------------------
-    # Part D: Generate Publication Summary Tables (Table 2 & Table 3 in .txt & .png)
+    # Part D: Generate Publication Summary Tables & Aligned Literature Metrics
     # -------------------------------------------------------------------------
     generate_publication_summary_tables(per_angle_results, total_dose_results)
+    export_literature_comparison_metrics(per_angle_results, total_dose_results)
+
+    # -------------------------------------------------------------------------
+    # Part D2: Compute Full-CT Monte Carlo Relative Statistical Uncertainty
+    # -------------------------------------------------------------------------
+    compute_full_ct_mc_uncertainty()
 
     # -------------------------------------------------------------------------
     # Part E: Render Clean Training Loss Curves from Exported History
@@ -426,21 +491,7 @@ def render_per_angle_patient_figure(
     metrics_g: Dict,
     out_file: Path,
 ):
-    """Render a 2x3 comparison figure (GT, 3D U-Net, Hierarchical GNN, CT density, and error maps).
-
-    Args:
-        pt_id: Patient identifier string.
-        theta: Gantry angle in degrees.
-        rho: [nz, ny, nx] CT density volume (g/cm^3).
-        gt: [nz, ny, nx] ground-truth dose volume (1e-12 Gy).
-        p_u: [nz, ny, nx] 3D U-Net predicted dose volume (1e-12 Gy).
-        p_g: [nz, ny, nx] Hierarchical GNN predicted dose volume (1e-12 Gy).
-        metrics_u: Dictionary of single-beam metrics for 3D U-Net.
-        metrics_g: Dictionary of single-beam metrics for Hierarchical GNN.
-        out_file: Output PNG path.
-    Returns:
-        Dict with keys 'cut_z', 'cut_y', 'cut_x', and 'd_max' for the slice through Dmax.
-    """
+    """Render a 2x3 comparison figure (GT, 3D U-Net, Hierarchical GNN, CT density, and error maps)."""
     d_max = float(gt.max())
     if d_max <= 0:
         d_max = 1.0
@@ -450,7 +501,6 @@ def render_per_angle_patient_figure(
 
     cut_z, cut_y, cut_x = np.unravel_index(np.argmax(gt), gt.shape)
 
-    # Single representative slice through the dose maximum (coronal)
     s_rho = rho[cut_z, :, :]
     s_gt  = gt[cut_z, :, :]
     s_u   = p_u[cut_z, :, :]
@@ -461,7 +511,6 @@ def render_per_angle_patient_figure(
     fig, axes = plt.subplots(2, 3, figsize=(18, 10), dpi=150)
     fig.patch.set_facecolor("white")
 
-    # Row 0: True MC | U-Net | GNN
     im_dose = axes[0, 0].imshow(s_gt,  cmap="turbo",   origin="lower", aspect="auto", vmin=0.0,   vmax=d_max)
     axes[0, 0].set_title("True MC Dose",        fontsize=12, fontweight="bold", pad=8)
 
@@ -471,7 +520,6 @@ def render_per_angle_patient_figure(
     axes[0, 2].imshow(s_g,  cmap="turbo",   origin="lower", aspect="auto", vmin=0.0,   vmax=d_max)
     axes[0, 2].set_title("Hierarchical GNN Prediction", fontsize=12, fontweight="bold", pad=8)
 
-    # Row 1: Density | U-Net error | GNN error
     im_rho = axes[1, 0].imshow(s_rho, cmap="bone",    origin="lower", aspect="auto", vmin=0.0,   vmax=1.85)
     axes[1, 0].set_title("CT Density",          fontsize=12, fontweight="bold", pad=8)
 
@@ -487,7 +535,6 @@ def render_per_angle_patient_figure(
 
     plt.tight_layout(rect=[0.02, 0.13, 0.98, 0.97])
 
-    # Colorbars at the bottom (raised to stay cleanly on-screen)
     cax0 = fig.add_axes([0.05, 0.06, 0.26, 0.02])
     cb0 = fig.colorbar(im_rho, cax=cax0, orientation="horizontal")
     cb0.set_label("Density (g/cm³)", fontsize=10, fontweight="bold")
@@ -519,18 +566,7 @@ def render_total_dose_patient_figure(
     metrics: Dict,
     out_file: Path,
 ):
-    """Render a 2x2 full-scan total dose comparison figure (GT, Total CT Dose U-Net, density, error).
-
-    Args:
-        pt_id: Patient identifier string.
-        rho: [nz, ny, nx] CT density volume (g/cm^3).
-        gt: [nz, ny, nx] ground-truth cumulative dose volume (1e-12 Gy).
-        pred: [nz, ny, nx] Total CT Dose U-Net predicted dose volume (1e-12 Gy).
-        metrics: Dictionary of total-dose metrics for this patient.
-        out_file: Output PNG path.
-    Returns:
-        Dict with keys 'cut_z', 'cut_y', 'cut_x', and 'd_max' for the slice through Dmax.
-    """
+    """Render a 2x2 full-scan total dose comparison figure (GT, Total CT Dose U-Net, density, error)."""
     d_max = float(gt.max())
     if d_max <= 0:
         d_max = 1.0
@@ -539,7 +575,6 @@ def render_total_dose_patient_figure(
 
     cut_z, cut_y, cut_x = np.unravel_index(np.argmax(gt), gt.shape)
 
-    # Single representative slice through the dose maximum (coronal)
     s_rho  = rho[cut_z, :, :]
     s_gt   = gt[cut_z, :, :]
     s_pred = pred[cut_z, :, :]
@@ -548,19 +583,15 @@ def render_total_dose_patient_figure(
     fig, axes = plt.subplots(2, 2, figsize=(14, 10), dpi=150)
     fig.patch.set_facecolor("white")
 
-    # Top-left: True MC Total Dose
     im_dose = axes[0, 0].imshow(s_gt, cmap="turbo", origin="lower", aspect="auto", vmin=0.0, vmax=d_max)
     axes[0, 0].set_title("True MC Total Dose", fontsize=12, fontweight="bold", pad=8)
 
-    # Top-right: U-Net Prediction
     axes[0, 1].imshow(s_pred, cmap="turbo", origin="lower", aspect="auto", vmin=0.0, vmax=d_max)
     axes[0, 1].set_title("Total CT Dose U-Net Prediction", fontsize=12, fontweight="bold", pad=8)
 
-    # Bottom-left: CT Density
     im_rho = axes[1, 0].imshow(s_rho, cmap="bone", origin="lower", aspect="auto", vmin=0.0, vmax=1.85)
     axes[1, 0].set_title("CT Density", fontsize=12, fontweight="bold", pad=8)
 
-    # Bottom-right: Difference
     im_err = axes[1, 1].imshow(s_err, cmap="coolwarm", origin="lower", aspect="auto", vmin=-20.0, vmax=20.0)
     axes[1, 1].set_title("Difference (% of D_max)", fontsize=12, fontweight="bold", pad=8)
 
@@ -570,7 +601,6 @@ def render_total_dose_patient_figure(
 
     plt.tight_layout(rect=[0.02, 0.13, 0.98, 0.97])
 
-    # Horizontal colorbars at the bottom (raised to stay cleanly on-screen)
     cax0 = fig.add_axes([0.06, 0.06, 0.26, 0.02])
     cb0 = fig.colorbar(im_rho, cax=cax0, orientation="horizontal")
     cb0.set_label("Density (g/cm³)", fontsize=10, fontweight="bold")
@@ -594,19 +624,20 @@ def render_total_dose_patient_figure(
     }
 
 
-
 # ==============================================================================
-# 4. Publication Summary Tables (Table 2 & Table 3 in .txt and .png)
+# 4. Publication Summary Tables & Literature Comparison Metrics
 # ==============================================================================
-def render_latex_style_table_png(caption: str, headers: List[str], rows: List[List[str]], out_png_path: Path):
+def render_latex_style_table_png(
+    caption: str,
+    headers: List[str],
+    rows: List[List[str]],
+    out_png_path: Path,
+    figsize: Tuple[float, float] = (11.5, 2.2),
+):
     """
-    Renders publication-grade tables matching LaTeX booktabs styling:
-    - Pure white background
-    - Elegant serif typography
-    - Bold headers with proper horizontal rules
-    - Left-aligned model names, centered numerical data
+    Renders publication-grade tables matching LaTeX booktabs styling.
     """
-    fig, ax = plt.subplots(figsize=(10.5, 2.2), dpi=220)
+    fig, ax = plt.subplots(figsize=figsize, dpi=220)
     fig.patch.set_facecolor("white")
     ax.axis("off")
 
@@ -630,25 +661,21 @@ def render_latex_style_table_png(caption: str, headers: List[str], rows: List[Li
         cell.set_facecolor("white")
         cell.get_text().set_fontfamily("serif")
 
-        # Left align architecture column
         if c == 0:
             cell.set_text_props(ha="left")
 
-        # Top border and header formatting
         if r == 0:
             cell.set_text_props(weight="bold")
             cell.visible_edges = "TB"
             cell.set_linewidth(1.4)
             cell.set_edgecolor("black")
         elif r == num_rows:
-            # Bottom border
             cell.visible_edges = "B"
             cell.set_linewidth(1.4)
             cell.set_edgecolor("black")
         else:
             cell.visible_edges = ""
 
-    # Ensure clean midrule under header
     for c in range(num_cols):
         table[(0, c)].visible_edges = "TB"
         table[(0, c)].set_edgecolor("black")
@@ -669,99 +696,272 @@ def generate_publication_summary_tables(per_angle_results: Dict, total_dose_resu
 
     # --- Table 2: Single-Beam Dose Prediction ---
     u_g3  = [per_angle_results[p]["unet"]["gamma_3"] for p in PATIENTS]
+    u_g2  = [per_angle_results[p]["unet"]["gamma_2"] for p in PATIENTS]
     u_mre = [per_angle_results[p]["unet"]["mre"] for p in PATIENTS]
     u_mae = [per_angle_results[p]["unet"]["mae"] for p in PATIENTS]
     u_w5  = [per_angle_results[p]["unet"]["w5"] for p in PATIENTS]
 
     g_g3  = [per_angle_results[p]["gnn"]["gamma_3"] for p in PATIENTS]
+    g_g2  = [per_angle_results[p]["gnn"]["gamma_2"] for p in PATIENTS]
     g_mre = [per_angle_results[p]["gnn"]["mre"] for p in PATIENTS]
     g_mae = [per_angle_results[p]["gnn"]["mae"] for p in PATIENTS]
     g_w5  = [per_angle_results[p]["gnn"]["w5"] for p in PATIENTS]
 
     cap2 = r"Table 2: Single-beam radiation dose prediction performance summary (Mean $\pm$ Standard Deviation) across the 12 unseen test patients comparing the 3D U-Net and Hierarchical GNN."
-    headers2 = ["Architecture", r"$\gamma(3\%/3\,\mathrm{mm})$ [%]", "MRE [%]", r"MAE [$\times 10^{-12}$ Gy]", r"$\delta < 5\%$ [%]"]
+    headers2 = [
+        "Architecture",
+        r"$\gamma(3\%/3\,\mathrm{mm})$ [%]",
+        r"$\gamma(2\%/2\,\mathrm{mm})$ [%]",
+        "MRE [%]",
+        r"MAE [$\times 10^{-12}$ Gy]",
+        r"$\delta < 5\%$ [%]",
+    ]
     rows2 = [
-        [r"3D U-Net", rf"{np.mean(u_g3):.1f} $\pm$ {np.std(u_g3):.1f}", rf"{np.mean(u_mre):.1f} $\pm$ {np.std(u_mre):.1f}", rf"{np.mean(u_mae):.4f} $\pm$ {np.std(u_mae):.4f}", rf"{np.mean(u_w5):.1f} $\pm$ {np.std(u_w5):.1f}"],
-        [r"Hierarchical GNN", rf"{np.mean(g_g3):.1f} $\pm$ {np.std(g_g3):.1f}", rf"{np.mean(g_mre):.1f} $\pm$ {np.std(g_mre):.1f}", rf"{np.mean(g_mae):.4f} $\pm$ {np.std(g_mae):.4f}", rf"{np.mean(g_w5):.1f} $\pm$ {np.std(g_w5):.1f}"]
+        [
+            r"3D U-Net",
+            rf"{np.mean(u_g3):.1f} $\pm$ {np.std(u_g3):.1f}",
+            rf"{np.mean(u_g2):.1f} $\pm$ {np.std(u_g2):.1f}",
+            rf"{np.mean(u_mre):.1f} $\pm$ {np.std(u_mre):.1f}",
+            rf"{np.mean(u_mae):.4f} $\pm$ {np.std(u_mae):.4f}",
+            rf"{np.mean(u_w5):.1f} $\pm$ {np.std(u_w5):.1f}",
+        ],
+        [
+            r"Hierarchical GNN",
+            rf"{np.mean(g_g3):.1f} $\pm$ {np.std(g_g3):.1f}",
+            rf"{np.mean(g_g2):.1f} $\pm$ {np.std(g_g2):.1f}",
+            rf"{np.mean(g_mre):.1f} $\pm$ {np.std(g_mre):.1f}",
+            rf"{np.mean(g_mae):.4f} $\pm$ {np.std(g_mae):.4f}",
+            rf"{np.mean(g_w5):.1f} $\pm$ {np.std(g_w5):.1f}",
+        ],
     ]
 
-    # Save Table 2 TXT
     t2_txt = OUT_DIR / "table2_single_beam_summary.txt"
     with open(t2_txt, "w", encoding="utf-8") as f:
         f.write("Table 2: Single-beam radiation dose prediction performance summary (Mean ± Standard Deviation) across the 12 unseen test patients comparing the 3D U-Net and Hierarchical GNN.\n")
-        f.write("=" * 110 + "\n")
-        f.write(f"{'Architecture':<22} | {'γ(3%/3 mm) [%]':<18} | {'MRE [%]':<14} | {'MAE [×10^-12 Gy]':<22} | {'δ < 5% [%]':<14}\n")
-        f.write("-" * 110 + "\n")
-        f.write(f"{'3D U-Net':<22} | {np.mean(u_g3):>5.1f} ± {np.std(u_g3):<9.1f} | {np.mean(u_mre):>5.1f} ± {np.std(u_mre):<5.1f} | {np.mean(u_mae):>6.4f} ± {np.std(u_mae):<12.4f} | {np.mean(u_w5):>5.1f} ± {np.std(u_w5):<5.1f}\n")
-        f.write(f"{'Hierarchical GNN':<22} | {np.mean(g_g3):>5.1f} ± {np.std(g_g3):<9.1f} | {np.mean(g_mre):>5.1f} ± {np.std(g_mre):<5.1f} | {np.mean(g_mae):>6.4f} ± {np.std(g_mae):<12.4f} | {np.mean(g_w5):>5.1f} ± {np.std(g_w5):<5.1f}\n")
-        f.write("=" * 110 + "\n")
+        f.write("=" * 130 + "\n")
+        f.write(f"{'Architecture':<20} | {'γ(3%/3 mm) [%]':<16} | {'γ(2%/2 mm) [%]':<16} | {'MRE [%]':<14} | {'MAE [×10^-12 Gy]':<22} | {'δ < 5% [%]':<14}\n")
+        f.write("-" * 130 + "\n")
+        f.write(f"{'3D U-Net':<20} | {np.mean(u_g3):>5.1f} ± {np.std(u_g3):<7.1f} | {np.mean(u_g2):>5.1f} ± {np.std(u_g2):<7.1f} | {np.mean(u_mre):>5.1f} ± {np.std(u_mre):<5.1f} | {np.mean(u_mae):>6.4f} ± {np.std(u_mae):<12.4f} | {np.mean(u_w5):>5.1f} ± {np.std(u_w5):<5.1f}\n")
+        f.write(f"{'Hierarchical GNN':<20} | {np.mean(g_g3):>5.1f} ± {np.std(g_g3):<7.1f} | {np.mean(g_g2):>5.1f} ± {np.std(g_g2):<7.1f} | {np.mean(g_mre):>5.1f} ± {np.std(g_mre):<5.1f} | {np.mean(g_mae):>6.4f} ± {np.std(g_mae):<12.4f} | {np.mean(g_w5):>5.1f} ± {np.std(g_w5):<5.1f}\n")
+        f.write("=" * 130 + "\n")
     print(f"  [✓] Saved: {t2_txt.name}")
 
-    # Save Table 2 PNG
-    render_latex_style_table_png(cap2, headers2, rows2, OUT_DIR / "table2_single_beam_summary.png")
+    render_latex_style_table_png(cap2, headers2, rows2, OUT_DIR / "table2_single_beam_summary.png", figsize=(12.2, 2.2))
 
     # --- Table 3: Total CT Scan Dose Prediction ---
     t_mre = [total_dose_results[p]["mre"] for p in PATIENTS]
     t_mae = [total_dose_results[p]["mae"] for p in PATIENTS]
     t_w5  = [total_dose_results[p]["w5"] for p in PATIENTS]
+    t_g22 = [total_dose_results[p]["gamma_2_2"] for p in PATIENTS]
+    t_g33 = [total_dose_results[p]["gamma_3_3"] for p in PATIENTS]
+    t_g11 = [total_dose_results[p]["gamma_1_1"] for p in PATIENTS]
 
     cap3 = r"Table 3: Cumulative full-scan CT dose prediction performance summary (Mean $\pm$ Standard Deviation) across the 12 unseen test patients for the 3D ResNet U-Net against DOSXYZnrc Monte Carlo ground truth."
-    headers3 = ["Architecture", "MRE [%]", r"MAE [$\times 10^{-12}$ Gy]", r"$\delta < 5\%$ [%]"]
+    headers3 = [
+        "Architecture",
+        "MRE [%]",
+        r"MAE [$\times 10^{-12}$ Gy]",
+        r"$\delta < 5\%$ [%]",
+        r"$\gamma(2\%/2\,\mathrm{mm})$ [%]",
+    ]
     rows3 = [
-        [r"3D ResNet U-Net", rf"{np.mean(t_mre):.2f} $\pm$ {np.std(t_mre):.2f}", rf"{np.mean(t_mae):.4f} $\pm$ {np.std(t_mae):.4f}", rf"{np.mean(t_w5):.2f} $\pm$ {np.std(t_w5):.2f}"]
+        [
+            r"3D ResNet U-Net",
+            rf"{np.mean(t_mre):.2f} $\pm$ {np.std(t_mre):.2f}",
+            rf"{np.mean(t_mae):.4f} $\pm$ {np.std(t_mae):.4f}",
+            rf"{np.mean(t_w5):.2f} $\pm$ {np.std(t_w5):.2f}",
+            rf"{np.mean(t_g22):.2f} $\pm$ {np.std(t_g22):.2f}",
+        ]
     ]
 
-    # Save Table 3 TXT
     t3_txt = OUT_DIR / "table3_total_dose_summary.txt"
     with open(t3_txt, "w", encoding="utf-8") as f:
         f.write("Table 3: Cumulative full-scan CT dose prediction performance summary (Mean ± Standard Deviation) across the 12 unseen test patients for the 3D ResNet U-Net against DOSXYZnrc Monte Carlo ground truth.\n")
-        f.write("=" * 100 + "\n")
-        f.write(f"{'Architecture':<24} | {'MRE [%]':<18} | {'MAE [×10^-12 Gy]':<24} | {'δ < 5% [%]':<16}\n")
-        f.write("-" * 100 + "\n")
-        f.write(f"{'3D ResNet U-Net':<24} | {np.mean(t_mre):>5.2f} ± {np.std(t_mre):<9.2f} | {np.mean(t_mae):>6.4f} ± {np.std(t_mae):<14.4f} | {np.mean(t_w5):>5.2f} ± {np.std(t_w5):<7.2f}\n")
-        f.write("=" * 100 + "\n")
+        f.write("=" * 145 + "\n")
+        f.write(f"{'Architecture':<20} | {'MRE [%]':<15} | {'MAE [×10^-12 Gy]':<22} | {'δ < 5% [%]':<15} | {'γ(2%/2 mm) [%]':<17} | {'γ(3%/3 mm) [%]':<17} | {'γ(1%/1 mm) [%]':<17}\n")
+        f.write("-" * 145 + "\n")
+        f.write(
+            f"{'3D ResNet U-Net':<20} | {np.mean(t_mre):>5.2f} ± {np.std(t_mre):<6.2f} | "
+            f"{np.mean(t_mae):>6.4f} ± {np.std(t_mae):<12.4f} | {np.mean(t_w5):>5.2f} ± {np.std(t_w5):<6.2f} | "
+            f"{np.mean(t_g22):>5.2f} ± {np.std(t_g22):<8.2f} | {np.mean(t_g33):>5.2f} ± {np.std(t_g33):<8.2f} | "
+            f"{np.mean(t_g11):>5.2f} ± {np.std(t_g11):<8.2f}\n"
+        )
+        f.write("=" * 145 + "\n")
     print(f"  [✓] Saved: {t3_txt.name}")
 
-    # Save Table 3 PNG
-    render_latex_style_table_png(cap3, headers3, rows3, OUT_DIR / "table3_total_dose_summary.png")
+    render_latex_style_table_png(cap3, headers3, rows3, OUT_DIR / "table3_total_dose_summary.png", figsize=(11.2, 2.2))
+
+
+def export_literature_comparison_metrics(per_angle_results: Dict, total_dose_results: Dict):
+    """Print and save exact aligned metrics for cross-model and Section 4.3 literature comparison."""
+    u_g3      = [per_angle_results[p]["unet"]["gamma_3"] for p in PATIENTS]
+    u_g2      = [per_angle_results[p]["unet"]["gamma_2"] for p in PATIENTS]
+    u_d3_body = [per_angle_results[p]["unet"]["delta3_body"] for p in PATIENTS]
+    u_d3_inf  = [per_angle_results[p]["unet"]["delta3_inf"] for p in PATIENTS]
+    u_lat     = [per_angle_results[p]["unet"]["lat_ms"] for p in PATIENTS[1:]]
+
+    g_g3      = [per_angle_results[p]["gnn"]["gamma_3"] for p in PATIENTS]
+    g_g2      = [per_angle_results[p]["gnn"]["gamma_2"] for p in PATIENTS]
+    g_d3_body = [per_angle_results[p]["gnn"]["delta3_body"] for p in PATIENTS]
+    g_d3_inf  = [per_angle_results[p]["gnn"]["delta3_inf"] for p in PATIENTS]
+    g_lat     = [per_angle_results[p]["gnn"]["lat_ms"] for p in PATIENTS[1:]]
+
+    t_mre     = [total_dose_results[p]["mre"] for p in PATIENTS]
+    t_mae     = [total_dose_results[p]["mae"] for p in PATIENTS]
+    t_w5      = [total_dose_results[p]["w5"] for p in PATIENTS]
+    t_g22     = [total_dose_results[p]["gamma_2_2"] for p in PATIENTS]
+    t_g33     = [total_dose_results[p]["gamma_3_3"] for p in PATIENTS]
+    t_g11     = [total_dose_results[p]["gamma_1_1"] for p in PATIENTS]
+
+    lines = [
+        "=" * 105,
+        "ALIGNED CROSS-MODEL & LITERATURE COMPARISON METRICS (SECTION 4.3)",
+        "=" * 105,
+        "Single-Beam (vs. Arsini et al. 2024 — δ < 3% D_max, γ(2%/2 mm), γ(3%/3 mm), & GPU Latency):",
+        f"  Model 1 (3D U-Net)         | δ < 3% (body): {np.mean(u_d3_body):.2f} ± {np.std(u_d3_body):.2f}% | "
+        f"δ < 3% (in-field): {np.mean(u_d3_inf):.2f} ± {np.std(u_d3_inf):.2f}% | "
+        f"γ(2%/2 mm): {np.mean(u_g2):.2f} ± {np.std(u_g2):.2f}% | γ(3%/3 mm): {np.mean(u_g3):.2f} ± {np.std(u_g3):.2f}% | "
+        f"GPU Latency: {np.mean(u_lat):.2f} ± {np.std(u_lat):.2f} ms",
+        f"  Model 2 (Hierarchical GNN) | δ < 3% (body): {np.mean(g_d3_body):.2f} ± {np.std(g_d3_body):.2f}% | "
+        f"δ < 3% (in-field): {np.mean(g_d3_inf):.2f} ± {np.std(g_d3_inf):.2f}% | "
+        f"γ(2%/2 mm): {np.mean(g_g2):.2f} ± {np.std(g_g2):.2f}% | γ(3%/3 mm): {np.mean(g_g3):.2f} ± {np.std(g_g3):.2f}% | "
+        f"GPU Latency: {np.mean(g_lat):.2f} ± {np.std(g_lat):.2f} ms",
+        "-" * 105,
+        "Full-Scan CT (Model 3 — Primary 2%/2 mm + Cross-Model 3%/3 mm + Literature Reference 1%/1 mm):",
+        f"  Model 3 (Total CT U-Net)   | Voxel MRE/RAE: {np.mean(t_mre):.2f} ± {np.std(t_mre):.2f}% | "
+        f"MAE: {np.mean(t_mae):.4f} ± {np.std(t_mae):.4f} ×10^-12 Gy | δ < 5%: {np.mean(t_w5):.2f} ± {np.std(t_w5):.2f}%",
+        f"                             | γ(2%/2 mm): {np.mean(t_g22):.2f} ± {np.std(t_g22):.2f}% | "
+        f"γ(3%/3 mm): {np.mean(t_g33):.2f} ± {np.std(t_g33):.2f}% | "
+        f"γ(1%/1 mm): {np.mean(t_g11):.2f} ± {np.std(t_g11):.2f}%",
+        "=" * 105,
+    ]
+    report = "\n".join(lines)
+    print("\n" + report)
+    out_lit = OUT_DIR / "literature_comparison_metrics.txt"
+    out_lit.write_text(report + "\n", encoding="utf-8")
+    print(f"  [✓] Saved: {out_lit.name}")
+
+
+def _read_3ddose_fast(filepath: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Parse dose and relative uncertainty fraction arrays from a DOSXYZnrc .3ddose file."""
+    values = np.fromstring(filepath.read_text(encoding="utf-8"), sep=" ")
+    nx, ny, nz = values[:3].astype(int)
+    nvox = int(nx * ny * nz)
+    pos = 3 + (nx + 1) + (ny + 1) + (nz + 1)
+    dose = values[pos:pos + nvox].reshape((nz, ny, nx))
+    unc = values[pos + nvox:pos + 2 * nvox].reshape((nz, ny, nx))
+    return dose, unc
+
+
+def compute_full_ct_mc_uncertainty():
+    """Compute and export relative statistical uncertainty (%) for full-CT .3ddose files."""
+    print("\nComputing full-CT Monte Carlo relative statistical uncertainty from .3ddose files...")
+    full_ct_dir = BASE_DIR / "resources" / "dataset" / "full_ct_dose"
+    dose_files = sorted(full_ct_dir.glob("*_36view.3ddose"))
+    if not dose_files:
+        print(f"  [!] No *_36view.3ddose files found in {full_ct_dir}")
+        return
+
+    def _summarize(files: List[Path]):
+        body_means, body_meds = [], []
+        inf_means, inf_meds = [], []
+        hd_means, hd_meds = [], []
+        for f in files:
+            dose, unc = _read_3ddose_fast(f)
+            npz_path = f.with_suffix(".npz")
+            if npz_path.exists():
+                mask = np.load(npz_path)["patient_mask"].astype(bool) & (dose > 0)
+            else:
+                mask = dose > 0
+            if not np.any(mask):
+                continue
+            dmax = float(dose[mask].max())
+            inf = mask & (dose >= 0.05 * dmax)
+            hd = mask & (dose >= 0.50 * dmax)
+
+            body_means.append(float(unc[mask].mean()) * 100.0)
+            body_meds.append(float(np.median(unc[mask])) * 100.0)
+            if np.any(inf):
+                inf_means.append(float(unc[inf].mean()) * 100.0)
+                inf_meds.append(float(np.median(unc[inf])) * 100.0)
+            if np.any(hd):
+                hd_means.append(float(unc[hd].mean()) * 100.0)
+                hd_meds.append(float(np.median(unc[hd])) * 100.0)
+
+        return {
+            "n": len(body_means),
+            "body_mean": body_means, "body_med": body_meds,
+            "inf_mean": inf_means, "inf_med": inf_meds,
+            "hd_mean": hd_means, "hd_med": hd_meds,
+        }
+
+    test_files = [full_ct_dir / f"{p}_36view.3ddose" for p in PATIENTS if (full_ct_dir / f"{p}_36view.3ddose").exists()]
+    stats_all = _summarize(dose_files)
+    stats_test = _summarize(test_files)
+
+    def _fmt(arr):
+        return f"mean {np.mean(arr):.2f} ± {np.std(arr):.2f}% (range {np.min(arr):.2f}–{np.max(arr):.2f}%)"
+
+    lines = [
+        "=" * 95,
+        "FULL-CT MONTE CARLO RELATIVE STATISTICAL UNCERTAINTY (Eq. 5–7, from *_36view.3ddose)",
+        "=" * 95,
+        f"\nAll patients in full_ct_dose (N = {stats_all['n']}):",
+        f"  Body (patient_mask, dose > 0)  | Per-patient mean:   {_fmt(stats_all['body_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_all['body_med'])}",
+        f"  In-field (dose >= 5% D_max)    | Per-patient mean:   {_fmt(stats_all['inf_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_all['inf_med'])}",
+        f"  High-dose (dose >= 50% D_max)  | Per-patient mean:   {_fmt(stats_all['hd_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_all['hd_med'])}",
+        f"\nTest cohort (N = {stats_test['n']}):",
+        f"  Body (patient_mask, dose > 0)  | Per-patient mean:   {_fmt(stats_test['body_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_test['body_med'])}",
+        f"  In-field (dose >= 5% D_max)    | Per-patient mean:   {_fmt(stats_test['inf_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_test['inf_med'])}",
+        f"  High-dose (dose >= 50% D_max)  | Per-patient mean:   {_fmt(stats_test['hd_mean'])}",
+        f"                                 | Per-patient median: {_fmt(stats_test['hd_med'])}",
+        "=" * 95,
+    ]
+    report = "\n".join(lines)
+    print(report)
+
+    out_txt = OUT_DIR / "mc_statistical_uncertainty_summary.txt"
+    out_txt.write_text(report + "\n", encoding="utf-8")
+    print(f"  [✓] Saved: {out_txt.name}")
 
 
 # ==============================================================================
 # 5. Clean Training Loss Curves
 # ==============================================================================
-def render_clean_loss_curves():
-    """Render training/validation loss curves individually and on one unified comparison plot.
-
-    Args:
-        None.
-    Returns:
-        None. Saves per-model PNGs and a combined single-axes plot (all_models_training_loss.png) to OUT_DIR.
-    """
+def render_clean_loss_curves(include_val_in_combined: bool = False):
+    """Render individual loss curves and a unified L/L_0 normalized comparison plot."""
     print("\nRendering clean training loss curves from history...")
 
     configs = [
         {
             "path": BASE_DIR / "outputs" / "unet_supercomputer" / "training_history.json",
-            "name": "3D U-Net",
+            "name": "3D U-Net (Model 1)",
             "color": "#1f77b4",
+            "ls": "-",
             "out": OUT_DIR / "unet_training_loss.png",
         },
         {
             "path": BASE_DIR / "outputs" / "gnn_hierarchical" / "training_history.json",
-            "name": "Hierarchical GNN",
+            "name": "Hierarchical GNN (Model 2)",
             "color": "#d95f02",
+            "ls": "--",
             "out": OUT_DIR / "gnn_training_loss.png",
         },
         {
             "path": BASE_DIR / "outputs" / "unet_total_dose" / "loss_history.json",
-            "name": "Total CT Dose U-Net",
+            "name": "Total CT Dose U-Net (Model 3)",
             "color": "#1b9e77",
+            "ls": "-.",
             "out": OUT_DIR / "total_dose_unet_training_loss.png",
         },
     ]
 
-    # Single unified axes plot comparing all models together
-    fig_all, ax_all = plt.subplots(figsize=(8.5, 5.2), dpi=200)
+    fig_all, ax_all = plt.subplots(figsize=(8.0, 4.8), dpi=220)
     fig_all.patch.set_facecolor("white")
     ax_all.set_facecolor("white")
 
@@ -775,29 +975,38 @@ def render_clean_loss_curves():
             with open(p, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
-            fig, ax = plt.subplots(figsize=(6.2, 4.2), dpi=180)
-            fig.patch.set_facecolor("white")
-            ax.set_facecolor("white")
-
             loss_dict = data.get("loss", {})
             hist = data.get("history", data)
 
-            ep_tr = loss_dict.get("epoch", hist.get("train_epochs", []))
-            loss_tr = loss_dict.get("train_loss", hist.get("train_loss", []))
-            val_loss = loss_dict.get("val_loss", hist.get("val_loss", []))
-            ep_val = hist.get("val_epochs", [])
-            val_mae = hist.get("val_mae", [])
+            ep_tr = np.asarray(loss_dict.get("epoch", hist.get("train_epochs", [])), dtype=float)
+            loss_tr = np.asarray(loss_dict.get("train_loss", hist.get("train_loss", [])), dtype=float)
+            val_loss = np.asarray(loss_dict.get("val_loss", hist.get("val_loss", [])), dtype=float)
+            ep_val = np.asarray(hist.get("val_epochs", []), dtype=float)
+            val_mae = np.asarray(hist.get("val_mae", []), dtype=float)
 
-            has_val_loss = bool(val_loss and len(val_loss) > 0)
+            if len(loss_tr) == 0:
+                print(f"  [!] Empty training loss in: {p}")
+                continue
 
-            # Individual plot
+            if len(ep_tr) == 0:
+                ep_tr = np.arange(1, len(loss_tr) + 1, dtype=float)
+            elif ep_tr[0] == 0:
+                ep_tr = ep_tr + 1.0
+
+            has_val_loss = val_loss.size > 0
+
+            # Individual unnormalized plot
+            fig, ax = plt.subplots(figsize=(6.2, 4.2), dpi=180)
+            fig.patch.set_facecolor("white")
+            ax.set_facecolor("white")
             ax.plot(ep_tr, loss_tr, color="#1f77b4", lw=2.0, label="Training Loss")
             if has_val_loss:
-                val_x = ep_tr if len(val_loss) == len(ep_tr) else ep_val
+                val_x = ep_tr if len(val_loss) == len(ep_tr) else (ep_val + 1.0 if ep_val.size > 0 and ep_val[0] == 0 else ep_val)
                 ax.plot(val_x, val_loss, color="#d62728", lw=1.8, ls="--", label="Validation Loss")
                 ax.set_ylabel("Loss", fontsize=10.5)
-            elif val_mae:
-                ax.plot(ep_val, val_mae, color="#d62728", lw=1.8, ls="--", label=r"Val MAE ($\times 10^{-12}$ Gy)")
+            elif val_mae.size > 0:
+                val_x = ep_val + 1.0 if ep_val.size > 0 and ep_val[0] == 0 else ep_val
+                ax.plot(val_x, val_mae, color="#d62728", lw=1.8, ls="--", label=r"Val MAE ($\times 10^{-12}$ Gy)")
                 ax.set_ylabel("Loss / Error", fontsize=10.5)
             else:
                 ax.set_ylabel("Loss", fontsize=10.5)
@@ -809,61 +1018,79 @@ def render_clean_loss_curves():
             fig.tight_layout()
             fig.savefig(cfg["out"], dpi=180, facecolor="white", bbox_inches="tight")
             plt.close(fig)
-            print(f"  [✓] Rendered clean loss curve: {cfg['out'].name}")
 
-            # Unified single-axes comparison plot
+            # Normalized curve (L / L_0) on unified plot
+            l0 = float(loss_tr[0])
+            loss_tr_norm = loss_tr / l0
+
             c = cfg["color"]
-            ax_all.plot(ep_tr, loss_tr, color=c, lw=2.0, ls="-", label=f"{cfg['name']} (Train)")
-            if has_val_loss:
-                val_x = ep_tr if len(val_loss) == len(ep_tr) else ep_val
-                ax_all.plot(val_x, val_loss, color=c, lw=1.8, ls="--", alpha=0.85, label=f"{cfg['name']} (Val)")
+            ax_all.plot(
+                ep_tr,
+                loss_tr_norm,
+                color=c,
+                lw=2.2,
+                ls=cfg["ls"],
+                label=f"{cfg['name']} ($L_0 = {l0:.3f}$)",
+            )
+
+            if include_val_in_combined and has_val_loss:
+                val_x = ep_tr if len(val_loss) == len(ep_tr) else (ep_val + 1.0 if ep_val.size > 0 and ep_val[0] == 0 else ep_val)
+                ax_all.plot(
+                    val_x,
+                    val_loss / float(val_loss[0]),
+                    color=c,
+                    lw=1.4,
+                    ls=":",
+                    alpha=0.75,
+                    label=f"{cfg['name']} Val",
+                )
 
         except Exception as e:
             print(f"  [!] Error rendering {cfg['name']}: {e}")
 
+    ax_all.axvline(60, color="#7f8c8d", linestyle=":", linewidth=1.2, alpha=0.8)
+    ax_all.text(58.5, 0.72, "Epoch 60\n(Models 2 & 3 end)", fontsize=8.5, color="#555555", ha="right", va="top")
+
+    ax_all.set_xlim(1, 122)
+    ax_all.set_ylim(bottom=0.0)
     ax_all.set_xlabel("Epoch", fontsize=11)
-    ax_all.set_ylabel("Loss", fontsize=11)
-    ax_all.set_title("Training and Validation Loss Comparison", fontsize=12.5, fontweight="bold", pad=10)
+    ax_all.set_ylabel(r"Normalised Training Loss ($L / L_0$)", fontsize=11)
+    ax_all.set_title("Normalised Training Convergence Across Models", fontsize=12, fontweight="bold", pad=10)
     ax_all.grid(True, linestyle=":", alpha=0.5)
-    ax_all.legend(frameon=True, fontsize=9, ncol=2, loc="upper right", facecolor="white", edgecolor="#dfe6e9")
+    ax_all.legend(frameon=True, fontsize=9.5, loc="upper right", facecolor="white", edgecolor="#dfe6e9")
+
     fig_all.tight_layout()
     all_out = OUT_DIR / "all_models_training_loss.png"
-    fig_all.savefig(all_out, dpi=200, facecolor="white", bbox_inches="tight")
+    fig_all.savefig(all_out, dpi=220, facecolor="white", bbox_inches="tight")
     plt.close(fig_all)
-    print(f"  [✓] Rendered unified single-axes plot: {all_out.name}")
+    print(f"  [✓] Rendered normalized unified plot: {all_out.name}")
 
 
 def copy_artifacts_to_brain():
-    """Copy generated summary tables, loss curves, and patient comparison PNGs to ARTIFACT_DIR if configured.
-
-    Args:
-        None.
-    Returns:
-        None.
-    """
+    """Copy generated summary tables, loss curves, and patient comparison PNGs to ARTIFACT_DIR if configured."""
     if ARTIFACT_DIR is None or not ARTIFACT_DIR.exists():
         return
 
     print("\nCopying master visualizations to artifact directory...")
-    # Summary tables & loss curves
     artifacts_to_copy = [
         "table2_single_beam_summary.png",
         "table2_single_beam_summary.txt",
         "table3_total_dose_summary.png",
         "table3_total_dose_summary.txt",
+        "literature_comparison_metrics.txt",
         "unet_training_loss.png",
         "gnn_training_loss.png",
         "total_dose_unet_training_loss.png",
         "all_models_training_loss.png",
         "visualization_slice_metadata.json",
         "visualization_slice_metadata.txt",
+        "mc_statistical_uncertainty_summary.txt",
     ]
     for name in artifacts_to_copy:
         src = OUT_DIR / name
         if src.exists():
             shutil.copy2(src, ARTIFACT_DIR / name)
 
-    # Sample patient comparisons (kept as-is)
     for p in PATIENTS:
         pa_src = PER_ANGLE_DIR / f"{p}_per_angle_comparison.png"
         tot_src = TOTAL_DOSE_DIR / f"{p}_total_dose_comparison.png"
