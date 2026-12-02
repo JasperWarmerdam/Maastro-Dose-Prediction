@@ -63,11 +63,3 @@ Outputs are written to `outputs/master_visualizations/`, including:
 ```bash
 python benchmark_inference.py
 ```
-
-## Test Cohort Results (12 Unseen Patients, NVIDIA TITAN V)
-
-| Model | Task | $\gamma(3\%/3\,\text{mm})$ [%] | MRE [%] | MAE [$\times 10^{-12}$ Gy] | $\delta < 5\%$ [%] | Inference [ms] |
-|---|---|---:|---:|---:|---:|---:|
-| **3D U-Net** | Single beam (50 keV) | $96.1 \pm 0.8$ | $12.9 \pm 0.8$ | $0.0323 \pm 0.0036$ | $93.5 \pm 1.2$ | $9.98 \pm 0.45$ |
-| **Hierarchical GNN** | Single beam (50 keV) | $79.3 \pm 9.6$ | $24.3 \pm 2.9$ | $0.0591 \pm 0.0120$ | $82.4 \pm 4.4$ | $33.81 \pm 1.04$ |
-| **Total CT Dose U-Net** | Full 36-view CT (80 kVp) | — | $4.39 \pm 0.32$ | $0.0119 \pm 0.0018$ | $99.69 \pm 0.15$ | $19.33 \pm 0.77$ |
